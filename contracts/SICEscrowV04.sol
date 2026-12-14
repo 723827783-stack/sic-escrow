@@ -384,7 +384,9 @@ contract SICEscrowV04 is SicSupportedChain, Ownable, ReentrancyGuard {
     }
 
     /// @notice Pull `amount` of this caller's credited USDC to `to`. `to` may be an address USDC will accept.
+    /// @dev Bumps the caller's `claimNonce`, so any `claimFor` signature signed before this call is no longer valid.
     function claim(address to, uint256 amount) external nonReentrant {
+        claimNonce[msg.sender] += 1;
         _claim(msg.sender, to, amount);
     }
 
@@ -432,7 +434,7 @@ contract SICEscrowV04 is SicSupportedChain, Ownable, ReentrancyGuard {
 
     function setMaxTotalEscrowed(uint256 next) external onlyOwner nonReentrant {
         if (next == 0 || next > ABSOLUTE_MAX_TVL) revert TvlCapOutOfRange(next, ABSOLUTE_MAX_TVL);
-        if (next < totalEscrowed) revert TvlCapBelowLiability(next, totalEscrowed);
+        if (next < totalEscrowed + claimableTotal) revert TvlCapBelowLiability(next, totalEscrowed + claimableTotal);
         if (next < maxTaskAmount) revert TaskCapExceedsTvl(maxTaskAmount, next);
         uint256 previous = maxTotalEscrowed;
         maxTotalEscrowed = next;
@@ -501,8 +503,10 @@ contract SICEscrowV04 is SicSupportedChain, Ownable, ReentrancyGuard {
         if (amount == 0) revert ZeroAmount();
         if (amount > maxTaskAmount) revert AmountExceedsTaskCap(amount, maxTaskAmount);
         if (amount > type(uint256).max / BPS_DENOMINATOR) revert AmountTooLarge(amount);
-        if (totalEscrowed + amount > maxTotalEscrowed) {
-            revert AmountExceedsTvlCap(totalEscrowed + amount, maxTotalEscrowed);
+        // The cap covers everything the contract owes: open tasks plus settled-but-unclaimed credits.
+        uint256 nextLiability = totalEscrowed + claimableTotal + amount;
+        if (nextLiability > maxTotalEscrowed) {
+            revert AmountExceedsTvlCap(nextLiability, maxTotalEscrowed);
         }
         if (deadline <= block.timestamp) revert DeadlineNotFuture();
         if (specHash == bytes32(0)) revert EmptyHash();

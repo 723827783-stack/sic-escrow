@@ -275,6 +275,100 @@ contract SICEscrowV04Test is Test {
         assertEq(escrow.totalEscrowed() + escrow.claimableTotal(), usdc.balanceOf(address(escrow)));
     }
 
+    // --- Regression tests for the two bugs reported on bounty #26 ---
+
+    /// @dev Cap bypass (PR #35 F1, #38 F3, #43 H-01): settled-but-unclaimed credits must count toward the total cap.
+    function test_regression_totalCapCountsUnclaimedCredits() public {
+        _fillCapWithUnclaimedCredits();
+        assertEq(escrow.totalEscrowed(), 0);
+        assertEq(escrow.claimableTotal(), 1_000e6);
+        assertEq(usdc.balanceOf(address(escrow)), 1_000e6);
+
+        // Every posting path must refuse one more unit while the unclaimed credits fill the cap.
+        usdc.mint(poster, 1e6);
+        vm.startPrank(poster);
+        vm.expectRevert(abi.encodeWithSelector(SICEscrowV04.AmountExceedsTvlCap.selector, 1_000e6 + 1, 1_000e6));
+        escrow.postTask(1, _deadline(), keccak256("over"), address(0));
+        vm.expectRevert(abi.encodeWithSelector(SICEscrowV04.AmountExceedsTvlCap.selector, 1_000e6 + 1, 1_000e6));
+        escrow.postAndAssign(1, _deadline(), keccak256("over"), worker, address(0));
+        vm.expectRevert(abi.encodeWithSelector(SICEscrowV04.AmountExceedsTvlCap.selector, 1_000e6 + 1, 1_000e6));
+        escrow.postBounty(1, _deadline(), keccak256("over"), address(0));
+        vm.stopPrank();
+        assertEq(usdc.balanceOf(address(escrow)), 1_000e6);
+
+        // The owner cannot set the cap below the full liability either.
+        vm.expectRevert(abi.encodeWithSelector(SICEscrowV04.TvlCapBelowLiability.selector, 999e6, 1_000e6));
+        escrow.setMaxTotalEscrowed(999e6);
+
+        // Once 100 USDC of credits are pulled, exactly 100 USDC of new tasks fits and no more.
+        vm.prank(worker);
+        escrow.claim(worker, 99_500_000);
+        vm.prank(treasury);
+        escrow.claim(treasury, 500_000);
+        assertEq(escrow.claimableTotal(), 900e6);
+        vm.startPrank(poster);
+        escrow.postTask(100e6, _deadline(), keccak256("fits"), address(0));
+        vm.expectRevert(abi.encodeWithSelector(SICEscrowV04.AmountExceedsTvlCap.selector, 1_000e6 + 1, 1_000e6));
+        escrow.postTask(1, _deadline(), keccak256("over"), address(0));
+        vm.stopPrank();
+        assertEq(escrow.totalEscrowed() + escrow.claimableTotal(), 1_000e6);
+        assertEq(usdc.balanceOf(address(escrow)), 1_000e6);
+    }
+
+    /// @dev Signature replay (PR #40 finding 1): a plain claim must invalidate earlier claimFor signatures.
+    function test_regression_plainClaimInvalidatesEarlierClaimForSignature() public {
+        uint256 id = _hireAndSubmit(worker);
+        vm.prank(poster);
+        escrow.acceptTask(id);
+        assertEq(escrow.claimable(worker), 995_000);
+
+        address alternate = makeAddr("alternate");
+        uint64 expiry = uint64(block.timestamp + 1 hours);
+        bytes memory oldSignature = _sign(escrow, worker, alternate, 995_000, expiry);
+
+        // The worker pulls directly, which must consume the signed nonce.
+        vm.prank(worker);
+        escrow.claim(worker, 995_000);
+        assertEq(escrow.claimNonce(worker), 1);
+        assertEq(escrow.claimable(worker), 0);
+
+        // A later credit of the same amount must not be spendable with the old signature.
+        uint256 id2 = _hireAndSubmit(worker);
+        vm.prank(poster);
+        escrow.acceptTask(id2);
+        assertEq(escrow.claimable(worker), 995_000);
+        vm.expectRevert(SICEscrowV04.BadClaimSignature.selector);
+        escrow.claimFor(worker, alternate, 995_000, expiry, oldSignature);
+        assertEq(usdc.balanceOf(alternate), 0);
+        assertEq(escrow.claimable(worker), 995_000);
+
+        // A fresh signature over the current nonce still works through claimFor.
+        bytes memory freshSignature = _sign(escrow, worker, alternate, 995_000, expiry);
+        escrow.claimFor(worker, alternate, 995_000, expiry, freshSignature);
+        assertEq(usdc.balanceOf(alternate), 995_000);
+        assertEq(escrow.claimable(worker), 0);
+        assertEq(escrow.claimNonce(worker), 2);
+    }
+
+    function test_regression_failedPlainClaimDoesNotBumpNonce() public {
+        vm.prank(worker);
+        vm.expectRevert(SICEscrowV04.ClaimAmount.selector);
+        escrow.claim(worker, 1);
+        assertEq(escrow.claimNonce(worker), 0);
+    }
+
+    function _fillCapWithUnclaimedCredits() internal {
+        usdc.mint(poster, 1_000e6);
+        for (uint256 i = 0; i < 10; i++) {
+            vm.prank(poster);
+            uint256 id = escrow.postAndAssign(100e6, _deadline(), keccak256("spec"), worker, address(0));
+            vm.prank(worker);
+            escrow.submitResult(id, keccak256("result"));
+            vm.prank(poster);
+            escrow.acceptTask(id);
+        }
+    }
+
     function _hireAndSubmit(address worker_) internal returns (uint256 id) {
         vm.prank(poster);
         id = escrow.postAndAssign(TASK, _deadline(), keccak256("spec"), worker_, address(0));
