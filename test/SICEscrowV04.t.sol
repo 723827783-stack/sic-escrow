@@ -5,6 +5,24 @@ import {Test} from "forge-std/Test.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {MockUSDC} from "../src/MockUSDC.sol";
 import {SICEscrowV04} from "../contracts/SICEscrowV04.sol";
+import {DeployV04BaseSepolia} from "../script/DeployV04BaseSepolia.s.sol";
+import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {IERC1271} from "@openzeppelin/contracts/interfaces/IERC1271.sol";
+
+/// @dev Minimal ERC-1271 wallet: a signature is valid when its owner EOA signed the digest.
+contract MockSmartWallet is IERC1271 {
+    address public immutable owner;
+
+    constructor(address owner_) {
+        owner = owner_;
+    }
+
+    function isValidSignature(bytes32 hash, bytes calldata signature) external view returns (bytes4) {
+        (address signer, ECDSA.RecoverError err,) = ECDSA.tryRecover(hash, signature);
+        if (err == ECDSA.RecoverError.NoError && signer == owner) return IERC1271.isValidSignature.selector;
+        return 0xffffffff;
+    }
+}
 
 contract BlocklistToken is ERC20 {
     mapping(address account => bool blocked) public blocked;
@@ -191,11 +209,7 @@ contract SICEscrowV04Test is Test {
         vm.prank(other);
         escrow.submitProposal(id, keccak256("second"));
         vm.prank(poster);
-        vm.expectRevert(SICEscrowV04.ProposalsPending.selector);
-        escrow.cancelTask(id);
-
-        vm.prank(poster);
-        escrow.selectSubmission(id, other);
+        escrow.selectSubmission(id, other, keccak256("second"));
         assertEq(escrow.getTask(id).worker, other);
         assertEq(escrow.getTask(id).resultHash, keccak256("second"));
 
@@ -207,7 +221,7 @@ contract SICEscrowV04Test is Test {
         SICEscrowV04.Challenge memory challenge = escrow.paymentChallenge(id);
         assertEq(challenge.worker, other);
         assertEq(challenge.bounty, true);
-        assertEq(challenge.amount, 0);
+        assertEq(challenge.amount, TASK);
         assertEq(uint8(challenge.status), uint8(SICEscrowV04.Status.Accepted));
     }
 
@@ -216,7 +230,8 @@ contract SICEscrowV04Test is Test {
         uint256 id = escrow.postBounty(TASK, _deadline(), keccak256("spec"), address(0));
         vm.prank(worker);
         escrow.submitProposal(id, keccak256("work"));
-        vm.warp(_deadline() + 1);
+        uint64 deadline = escrow.getTask(id).deadline;
+        vm.warp(uint256(deadline) + escrow.SELECTION_GRACE() + 1);
         escrow.refundTask(id);
         assertEq(escrow.claimable(poster), TASK);
         assertEq(escrow.claimable(treasury), 0);
@@ -355,6 +370,283 @@ contract SICEscrowV04Test is Test {
         vm.expectRevert(SICEscrowV04.ClaimAmount.selector);
         escrow.claim(worker, 1);
         assertEq(escrow.claimNonce(worker), 0);
+    }
+
+    // --- Regression tests for the remaining bounty #26 findings ---
+
+    /// @dev PR #83 H-1: a dispute with an absent per-task arbiter must not lock funds forever.
+    function test_regression_defaultArbiterCanRuleAfterTakeoverDelay() public {
+        address absent = makeAddr("absentArbiter");
+        uint256 id = _hireSubmitAndDispute(absent);
+        uint64 disputedAt = escrow.getTask(id).disputedAt;
+        assertEq(disputedAt, uint64(block.timestamp));
+
+        vm.warp(uint256(disputedAt) + escrow.DEFAULT_ARBITER_TAKEOVER() - 1);
+        vm.prank(arbiter);
+        vm.expectRevert(SICEscrowV04.NotArbiter.selector);
+        escrow.resolveDispute(id, 10_000);
+
+        vm.warp(uint256(disputedAt) + escrow.DEFAULT_ARBITER_TAKEOVER());
+        vm.prank(other);
+        vm.expectRevert(SICEscrowV04.NotArbiter.selector);
+        escrow.resolveDispute(id, 10_000);
+        vm.prank(arbiter);
+        escrow.resolveDispute(id, 10_000);
+        assertEq(uint8(escrow.getTask(id).status), uint8(SICEscrowV04.Status.Accepted));
+        assertEq(escrow.claimable(worker), 995_000);
+        assertEq(escrow.totalEscrowed() + escrow.claimableTotal(), usdc.balanceOf(address(escrow)));
+    }
+
+    /// @dev PR #83 H-1: after DISPUTE_TIMEOUT anyone can settle the dispute as a neutral 50/50 split.
+    function test_regression_expiredDisputeSettlesFiftyFifty() public {
+        uint256 id = _hireSubmitAndDispute(makeAddr("absentArbiter"));
+        uint64 disputedAt = escrow.getTask(id).disputedAt;
+
+        vm.warp(uint256(disputedAt) + escrow.DISPUTE_TIMEOUT() - 1);
+        vm.expectRevert(SICEscrowV04.DisputeNotExpired.selector);
+        escrow.resolveExpiredDispute(id);
+
+        vm.warp(uint256(disputedAt) + escrow.DISPUTE_TIMEOUT());
+        vm.prank(other);
+        escrow.resolveExpiredDispute(id);
+        assertEq(uint8(escrow.getTask(id).status), uint8(SICEscrowV04.Status.Resolved));
+        assertEq(escrow.claimable(worker), 497_500);
+        assertEq(escrow.claimable(treasury), 2_500);
+        assertEq(escrow.claimable(poster), 500_000);
+        assertEq(escrow.totalEscrowed(), 0);
+        assertEq(escrow.claimableTotal(), usdc.balanceOf(address(escrow)));
+
+        vm.expectRevert(abi.encodeWithSelector(SICEscrowV04.InvalidStatus.selector, SICEscrowV04.Status.Resolved));
+        escrow.resolveExpiredDispute(id);
+    }
+
+    function test_regression_expiredDisputeCannotSettleNonDisputedTask() public {
+        uint256 id = _hireAndSubmit(worker);
+        vm.warp(block.timestamp + 60 days);
+        vm.expectRevert(abi.encodeWithSelector(SICEscrowV04.InvalidStatus.selector, SICEscrowV04.Status.Submitted));
+        escrow.resolveExpiredDispute(id);
+    }
+
+    /// @dev PR #43 H-02: a worker swapping the proposal in front of selection must make the selection revert.
+    function test_regression_selectionBindsTheReviewedProposal() public {
+        uint256 id = _postBounty();
+        vm.prank(worker);
+        escrow.submitProposal(id, keccak256("good"));
+        // The poster reviews "good". The worker front-runs the selection with a swap.
+        vm.prank(worker);
+        escrow.submitProposal(id, keccak256("garbage"));
+
+        vm.prank(poster);
+        vm.expectRevert(
+            abi.encodeWithSelector(SICEscrowV04.ProposalMismatch.selector, keccak256("good"), keccak256("garbage"))
+        );
+        escrow.selectSubmission(id, worker, keccak256("good"));
+        assertEq(uint8(escrow.getTask(id).status), uint8(SICEscrowV04.Status.Open));
+
+        vm.prank(poster);
+        escrow.selectSubmission(id, worker, keccak256("garbage"));
+        assertEq(escrow.getTask(id).resultHash, keccak256("garbage"));
+    }
+
+    /// @dev PR #43 M-01: proposals made on time can still be selected during the grace window; late ones cannot be made.
+    function test_regression_selectAfterDeadlineWithinGrace() public {
+        uint256 id = _postBounty();
+        uint64 deadline = escrow.getTask(id).deadline;
+        vm.prank(worker);
+        escrow.submitProposal(id, keccak256("ontime"));
+
+        vm.warp(uint256(deadline) + 1);
+        vm.prank(other);
+        vm.expectRevert(SICEscrowV04.DeadlinePassed.selector);
+        escrow.submitProposal(id, keccak256("late"));
+        vm.prank(worker);
+        vm.expectRevert(SICEscrowV04.DeadlinePassed.selector);
+        escrow.submitProposal(id, keccak256("swap-late"));
+
+        // Nobody can refund out from under the poster during the grace window.
+        vm.expectRevert(SICEscrowV04.DeadlineNotReached.selector);
+        escrow.refundTask(id);
+
+        vm.warp(uint256(deadline) + escrow.SELECTION_GRACE());
+        vm.prank(poster);
+        escrow.selectSubmission(id, worker, keccak256("ontime"));
+        assertEq(uint8(escrow.getTask(id).status), uint8(SICEscrowV04.Status.Submitted));
+    }
+
+    function test_regression_selectionWindowClosesAndRefundOpens() public {
+        uint256 id = _postBounty();
+        uint64 deadline = escrow.getTask(id).deadline;
+        vm.prank(worker);
+        escrow.submitProposal(id, keccak256("ontime"));
+        vm.warp(uint256(deadline) + escrow.SELECTION_GRACE() + 1);
+        vm.prank(poster);
+        vm.expectRevert(SICEscrowV04.SelectionWindowClosed.selector);
+        escrow.selectSubmission(id, worker, keccak256("ontime"));
+        escrow.refundTask(id);
+        assertEq(escrow.claimable(poster), TASK);
+    }
+
+    function test_bountyWithoutProposalsRefundsRightAfterDeadline() public {
+        uint256 id = _postBounty();
+        vm.warp(uint256(escrow.getTask(id).deadline) + 1);
+        escrow.refundTask(id);
+        assertEq(escrow.claimable(poster), TASK);
+    }
+
+    /// @dev PR #43 M-02, PR #40 info: a free proposal must not lock the poster's USDC until the deadline.
+    function test_regression_spamProposalDoesNotBlockCancel() public {
+        uint256 id = _postBounty();
+        vm.prank(other);
+        escrow.submitProposal(id, keccak256("spam"));
+        vm.prank(poster);
+        escrow.cancelTask(id);
+        assertEq(uint8(escrow.getTask(id).status), uint8(SICEscrowV04.Status.Cancelled));
+        assertEq(escrow.claimable(poster), TASK);
+        assertEq(escrow.totalEscrowed(), 0);
+
+        vm.prank(worker);
+        vm.expectRevert(abi.encodeWithSelector(SICEscrowV04.InvalidStatus.selector, SICEscrowV04.Status.Cancelled));
+        escrow.submitProposal(id, keccak256("after"));
+    }
+
+    function test_selectedWorkerCannotBeCancelledOut() public {
+        uint256 id = _postBounty();
+        vm.prank(worker);
+        escrow.submitProposal(id, keccak256("work"));
+        vm.prank(poster);
+        escrow.selectSubmission(id, worker, keccak256("work"));
+        vm.prank(poster);
+        vm.expectRevert(abi.encodeWithSelector(SICEscrowV04.NotCancellable.selector, SICEscrowV04.Status.Submitted));
+        escrow.cancelTask(id);
+    }
+
+    /// @dev PR #43 M-03: claimFor must accept ERC-1271 smart-wallet signatures and still reject bad ones.
+    function test_regression_claimForAcceptsErc1271Wallet() public {
+        uint256 ownerKey = 0xB0B;
+        MockSmartWallet wallet = new MockSmartWallet(vm.addr(ownerKey));
+        uint256 id = _hireAndSubmit(address(wallet));
+        vm.prank(poster);
+        escrow.acceptTask(id);
+        assertEq(escrow.claimable(address(wallet)), 995_000);
+
+        address to = makeAddr("walletPayout");
+        uint64 expiry = uint64(block.timestamp + 1 hours);
+        bytes32 digest = escrow.claimDigest(address(wallet), to, 995_000, expiry);
+
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(WORKER_KEY, digest);
+        vm.expectRevert(SICEscrowV04.BadClaimSignature.selector);
+        escrow.claimFor(address(wallet), to, 995_000, expiry, abi.encodePacked(r, s, v));
+
+        (v, r, s) = vm.sign(ownerKey, digest);
+        escrow.claimFor(address(wallet), to, 995_000, expiry, abi.encodePacked(r, s, v));
+        assertEq(usdc.balanceOf(to), 995_000);
+        assertEq(escrow.claimable(address(wallet)), 0);
+        assertEq(escrow.claimNonce(address(wallet)), 1);
+
+        vm.expectRevert(SICEscrowV04.BadClaimSignature.selector);
+        escrow.claimFor(address(wallet), to, 995_000, expiry, abi.encodePacked(r, s, v));
+    }
+
+    function test_claimForRejectsWrongEoaSigner() public {
+        uint256 id = _hireAndSubmit(worker);
+        vm.prank(poster);
+        escrow.acceptTask(id);
+        uint64 expiry = uint64(block.timestamp + 1 hours);
+        bytes32 digest = escrow.claimDigest(worker, other, 995_000, expiry);
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(0xBAD, digest);
+        vm.expectRevert(SICEscrowV04.BadClaimSignature.selector);
+        escrow.claimFor(worker, other, 995_000, expiry, abi.encodePacked(r, s, v));
+    }
+
+    /// @dev PR #40 L2/L3, #43 L-01, #83 L-1: previewRelease and paymentChallenge must report what really happens.
+    function test_regression_viewsReportActualSettlement() public {
+        uint256 id = _hireSubmitAndDispute(address(0));
+        vm.expectRevert(SICEscrowV04.PreviewNeedsShare.selector);
+        escrow.previewRelease(id);
+        (uint256 pNet, uint256 pFee, uint256 pRefund) = escrow.previewResolve(id, 2_500);
+        assertEq(pNet, 248_750);
+        assertEq(pFee, 1_250);
+        assertEq(pRefund, 750_000);
+
+        vm.prank(arbiter);
+        escrow.resolveDispute(id, 2_500);
+        (uint256 net, uint256 fee, uint256 refund) = escrow.previewRelease(id);
+        assertEq(net, escrow.claimable(worker));
+        assertEq(fee, escrow.claimable(treasury));
+        assertEq(refund, escrow.claimable(poster));
+        assertEq(net, 248_750);
+        assertEq(refund, 750_000);
+
+        SICEscrowV04.Challenge memory challenge = escrow.paymentChallenge(id);
+        assertEq(challenge.amount, TASK);
+        assertEq(uint8(challenge.status), uint8(SICEscrowV04.Status.Resolved));
+        assertEq(escrow.getTask(id).workerGross, 250_000);
+    }
+
+    function test_previewReleaseAfterRefundAndBeforeSettlement() public {
+        uint256 id = _hireAndSubmit(worker);
+        (uint256 net, uint256 fee, uint256 refund) = escrow.previewRelease(id);
+        assertEq(net, 995_000);
+        assertEq(fee, 5_000);
+        assertEq(refund, 0);
+
+        vm.prank(poster);
+        uint256 id2 = escrow.postTask(TASK, _deadline(), keccak256("spec"), address(0));
+        vm.warp(_deadline() + 1);
+        escrow.refundTask(id2);
+        (net, fee, refund) = escrow.previewRelease(id2);
+        assertEq(net, 0);
+        assertEq(fee, 0);
+        assertEq(refund, TASK);
+        assertEq(escrow.paymentChallenge(id2).amount, TASK);
+        // A refunded task cannot be refunded or cancelled again even though amount is kept.
+        vm.expectRevert(abi.encodeWithSelector(SICEscrowV04.NotRefundable.selector, SICEscrowV04.Status.Refunded));
+        escrow.refundTask(id2);
+        vm.prank(poster);
+        vm.expectRevert(abi.encodeWithSelector(SICEscrowV04.NotCancellable.selector, SICEscrowV04.Status.Refunded));
+        escrow.cancelTask(id2);
+        assertEq(escrow.totalEscrowed() + escrow.claimableTotal(), usdc.balanceOf(address(escrow)));
+    }
+
+    /// @dev The v0.4 deploy script targets Base Sepolia only and deploys SICEscrowV04 with mainnet disabled.
+    ///      Runs only inside the local test EVM; nothing is broadcast to a network.
+    function test_deployScriptDeploysV04OnBaseSepoliaOnly() public {
+        DeployV04BaseSepolia deployer = new DeployV04BaseSepolia();
+        vm.setEnv("USDC_ADDRESS", vm.toString(address(usdc)));
+        vm.setEnv("FEE_RECIPIENT", vm.toString(treasury));
+        vm.setEnv("ARBITER", vm.toString(arbiter));
+        vm.setEnv("PRIVATE_KEY", vm.toString(uint256(0xDE9107)));
+        vm.setEnv("MAX_TASK_AMOUNT", "50000000");
+        vm.setEnv("MAX_TOTAL_ESCROWED", "500000000");
+
+        vm.expectRevert(bytes("DeployV04BaseSepolia: Base Sepolia (84532) only"));
+        deployer.run();
+
+        vm.chainId(84532);
+        SICEscrowV04 deployed = deployer.run();
+        assertEq(deployed.VERSION(), "SICEscrow-0.4.0-draft");
+        assertEq(deployed.mainnetEnabled(), false);
+        assertEq(address(deployed.usdc()), address(usdc));
+        assertEq(deployed.maxTaskAmount(), 50e6);
+        assertEq(deployed.maxTotalEscrowed(), 500e6);
+
+        vm.setEnv("USDC_ADDRESS", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913");
+        vm.expectRevert(bytes("DeployV04BaseSepolia: refusing Base mainnet USDC"));
+        deployer.run();
+    }
+
+    function _postBounty() internal returns (uint256 id) {
+        vm.prank(poster);
+        id = escrow.postBounty(TASK, _deadline(), keccak256("spec"), address(0));
+    }
+
+    function _hireSubmitAndDispute(address taskArbiter_) internal returns (uint256 id) {
+        vm.prank(poster);
+        id = escrow.postAndAssign(TASK, _deadline(), keccak256("spec"), worker, taskArbiter_);
+        vm.prank(worker);
+        escrow.submitResult(id, keccak256("result"));
+        vm.prank(poster);
+        escrow.disputeTask(id, keccak256("reason"));
     }
 
     function _fillCapWithUnclaimedCredits() internal {

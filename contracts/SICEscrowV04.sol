@@ -6,7 +6,7 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
-import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {SignatureChecker} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import {MessageHashUtils} from "@openzeppelin/contracts/utils/cryptography/MessageHashUtils.sol";
 import {SicSupportedChain} from "../src/SicSupportedChain.sol";
 
@@ -15,6 +15,11 @@ import {SicSupportedChain} from "../src/SicSupportedChain.sol";
 /// @dev Settlement credits pull-balances. A reverting USDC transfer can no longer roll a payout back.
 ///      The worker or fee recipient later calls `claim` and may name a different receiving address.
 ///      A bounty collects proposals and the poster picks one. The default arbiter can be overridden per task.
+///      Dispute timeout: a dispute cannot lock funds forever. After DEFAULT_ARBITER_TAKEOVER the deployment
+///      arbiter may also rule on a task that named its own arbiter. After DISPUTE_TIMEOUT anyone may settle the
+///      dispute as a neutral 50/50 split (fee only on the worker half). The fallback is neutral on purpose: the poster
+///      chooses the per-task arbiter and either party can open a dispute, so a fallback that favoured one side would
+///      reward that side for appointing or waiting on an absent arbiter.
 contract SICEscrowV04 is SicSupportedChain, Ownable, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
@@ -25,6 +30,13 @@ contract SICEscrowV04 is SicSupportedChain, Ownable, ReentrancyGuard {
     uint64 public constant MAX_REVIEW_WINDOW = 30 days;
     uint256 public constant ABSOLUTE_MAX_TASK_AMOUNT = 100e6;
     uint256 public constant ABSOLUTE_MAX_TVL = 1_000e6;
+    /// @notice After this long in Disputed, the deployment arbiter may rule even if the task named its own arbiter.
+    uint64 public constant DEFAULT_ARBITER_TAKEOVER = 14 days;
+    /// @notice After this long in Disputed, anyone may settle the dispute as a 50/50 split.
+    uint64 public constant DISPUTE_TIMEOUT = 30 days;
+    uint16 public constant DISPUTE_TIMEOUT_WORKER_SHARE_BPS = 5_000;
+    /// @notice A bounty poster may still select a proposal made on time for this long after the deadline.
+    uint64 public constant SELECTION_GRACE = 7 days;
 
     bytes32 public constant CLAIM_TYPEHASH =
         keccak256("Claim(address creditor,address to,uint256 amount,uint256 nonce,uint64 expiry)");
@@ -45,16 +57,20 @@ contract SICEscrowV04 is SicSupportedChain, Ownable, ReentrancyGuard {
         address poster;
         address worker;
         address taskArbiter;
+        /// @dev Funded price. Kept after settlement; `status` tells whether it is still escrowed.
         uint256 amount;
         uint64 deadline;
         uint64 postedAt;
         uint64 submittedAt;
+        uint64 disputedAt;
         uint16 feeBpsSnapshot;
         Status status;
         bool bounty;
         bytes32 specHash;
         bytes32 resultHash;
         bytes32 disputeReasonHash;
+        /// @dev Worker gross (before fee) credited at settlement. Zero until settled and for refunds/cancels.
+        uint256 workerGross;
     }
 
     /// @notice Fields an agent or an HTTP 402 handler can quote without parsing logs.
@@ -110,7 +126,10 @@ contract SICEscrowV04 is SicSupportedChain, Ownable, ReentrancyGuard {
     error BountyMode();
     error NotBounty();
     error NoProposal();
-    error ProposalsPending();
+    error ProposalMismatch(bytes32 expected, bytes32 current);
+    error SelectionWindowClosed();
+    error DisputeNotExpired();
+    error PreviewNeedsShare();
     error InvalidRecipient();
     error ClaimAmount();
     error ClaimExpired();
@@ -284,14 +303,17 @@ contract SICEscrowV04 is SicSupportedChain, Ownable, ReentrancyGuard {
     }
 
     /// @notice Poster chooses the proposal that will be reviewed. That worker is the only one who can be paid.
-    function selectSubmission(uint256 taskId, address worker_) external nonReentrant {
+    /// @dev `expectedResultHash` must equal the proposal the poster reviewed, so a worker cannot swap it in
+    ///      front of the selection. Proposals close at the deadline; selection stays open for SELECTION_GRACE more.
+    function selectSubmission(uint256 taskId, address worker_, bytes32 expectedResultHash) external nonReentrant {
         Task storage task = _requireTask(taskId);
         if (!task.bounty) revert NotBounty();
         if (msg.sender != task.poster) revert NotPoster();
         if (task.status != Status.Open) revert InvalidStatus(task.status);
-        if (block.timestamp > task.deadline) revert DeadlinePassed();
+        if (block.timestamp > uint256(task.deadline) + uint256(SELECTION_GRACE)) revert SelectionWindowClosed();
         bytes32 resultHash = proposals[taskId][worker_];
         if (resultHash == bytes32(0)) revert NoProposal();
+        if (resultHash != expectedResultHash) revert ProposalMismatch(expectedResultHash, resultHash);
 
         task.worker = worker_;
         task.resultHash = resultHash;
@@ -334,16 +356,33 @@ contract SICEscrowV04 is SicSupportedChain, Ownable, ReentrancyGuard {
         if (reasonHash == bytes32(0)) revert EmptyHash();
         if (block.timestamp >= uint256(task.submittedAt) + uint256(reviewWindow)) revert ReviewWindowElapsed();
         task.disputeReasonHash = reasonHash;
+        task.disputedAt = uint64(block.timestamp);
         task.status = Status.Disputed;
         emit TaskDisputed(taskId, msg.sender, reasonHash);
     }
 
+    /// @notice The task's arbiter rules. After DEFAULT_ARBITER_TAKEOVER the deployment arbiter may rule as well.
     function resolveDispute(uint256 taskId, uint16 workerShareBps) external nonReentrant {
         Task storage task = _requireTask(taskId);
-        if (msg.sender != _arbiterOf(task)) revert NotArbiter();
         if (task.status != Status.Disputed) revert InvalidStatus(task.status);
+        if (msg.sender != _arbiterOf(task)) {
+            bool takeover = msg.sender == arbiter
+                && block.timestamp >= uint256(task.disputedAt) + uint256(DEFAULT_ARBITER_TAKEOVER);
+            if (!takeover) revert NotArbiter();
+        }
         if (workerShareBps > BPS_DENOMINATOR) revert ShareOutOfRange(workerShareBps);
+        _resolve(taskId, task, workerShareBps);
+    }
 
+    /// @notice Anyone may settle a dispute nobody ruled on within DISPUTE_TIMEOUT, as a 50/50 split.
+    function resolveExpiredDispute(uint256 taskId) external nonReentrant {
+        Task storage task = _requireTask(taskId);
+        if (task.status != Status.Disputed) revert InvalidStatus(task.status);
+        if (block.timestamp < uint256(task.disputedAt) + uint256(DISPUTE_TIMEOUT)) revert DisputeNotExpired();
+        _resolve(taskId, task, DISPUTE_TIMEOUT_WORKER_SHARE_BPS);
+    }
+
+    function _resolve(uint256 taskId, Task storage task, uint16 workerShareBps) internal {
         uint256 amount = task.amount;
         uint256 workerGross = _applyBps(amount, workerShareBps);
         Status terminal;
@@ -360,23 +399,28 @@ contract SICEscrowV04 is SicSupportedChain, Ownable, ReentrancyGuard {
         Task storage task = _requireTask(taskId);
         if (task.status != Status.Open && task.status != Status.Assigned) revert NotRefundable(task.status);
         if (block.timestamp <= task.deadline) revert DeadlineNotReached();
+        // A bounty with on-time proposals keeps its selection grace; the poster can still cancel at any time.
+        if (task.bounty && proposalCount[taskId] > 0) {
+            if (block.timestamp <= uint256(task.deadline) + uint256(SELECTION_GRACE)) revert DeadlineNotReached();
+        }
         uint256 amount = task.amount;
         address poster = task.poster;
-        task.amount = 0;
         task.status = Status.Refunded;
         totalEscrowed -= amount;
         emit TaskRefunded(taskId, poster, amount);
         _credit(taskId, poster, amount);
     }
 
+    /// @notice The poster may cancel while the task is Open: no worker assigned and no bounty proposal selected.
+    /// @dev Unselected bounty proposals never carried a right to payment (the poster could always let the bounty
+    ///      lapse), so a free proposal no longer locks the poster's USDC until the deadline. Once a proposal is
+    ///      selected the task is Submitted and cannot be cancelled, so a selected worker is not affected.
     function cancelTask(uint256 taskId) external nonReentrant {
         Task storage task = _requireTask(taskId);
         if (msg.sender != task.poster) revert NotPoster();
         if (task.status != Status.Open) revert NotCancellable(task.status);
-        if (task.bounty && proposalCount[taskId] > 0) revert ProposalsPending();
         uint256 amount = task.amount;
         address poster = task.poster;
-        task.amount = 0;
         task.status = Status.Cancelled;
         totalEscrowed -= amount;
         emit TaskCancelled(taskId, poster, amount);
@@ -391,14 +435,14 @@ contract SICEscrowV04 is SicSupportedChain, Ownable, ReentrancyGuard {
     }
 
     /// @notice Pull `creditor`'s USDC to `to` using the creditor's EIP-712 signature. A relayer pays the gas.
+    /// @dev EOAs sign with ECDSA; contract wallets (Safe, smart accounts) are checked with ERC-1271.
     function claimFor(address creditor, address to, uint256 amount, uint64 expiry, bytes calldata signature)
         external
         nonReentrant
     {
         if (block.timestamp > expiry) revert ClaimExpired();
         bytes32 digest = claimDigest(creditor, to, amount, expiry);
-        address signer = ECDSA.recover(digest, signature);
-        if (signer != creditor) revert BadClaimSignature();
+        if (!SignatureChecker.isValidSignatureNow(creditor, digest, signature)) revert BadClaimSignature();
         claimNonce[creditor] += 1;
         _claim(creditor, to, amount);
     }
@@ -446,13 +490,31 @@ contract SICEscrowV04 is SicSupportedChain, Ownable, ReentrancyGuard {
         workerNet = amount - fee;
     }
 
+    /// @notice Settled tasks: the split that was actually credited. Open, Assigned or Submitted tasks: the split a
+    ///         full acceptance would credit. Disputed tasks revert with PreviewNeedsShare; use previewResolve.
     function previewRelease(uint256 taskId)
         external
         view
         returns (uint256 workerNet, uint256 fee, uint256 posterRefund)
     {
         Task storage task = _requireTask(taskId);
-        return _preview(task.amount, task.amount, task.feeBpsSnapshot);
+        Status s = task.status;
+        if (s == Status.Disputed) revert PreviewNeedsShare();
+        if (s == Status.Open || s == Status.Assigned || s == Status.Submitted) {
+            return _preview(task.amount, task.amount, task.feeBpsSnapshot);
+        }
+        return _preview(task.amount, task.workerGross, task.feeBpsSnapshot);
+    }
+
+    /// @notice The split a dispute ruling of `workerShareBps` would credit for this task.
+    function previewResolve(uint256 taskId, uint16 workerShareBps)
+        external
+        view
+        returns (uint256 workerNet, uint256 fee, uint256 posterRefund)
+    {
+        Task storage task = _requireTask(taskId);
+        if (workerShareBps > BPS_DENOMINATOR) revert ShareOutOfRange(workerShareBps);
+        return _preview(task.amount, _applyBps(task.amount, workerShareBps), task.feeBpsSnapshot);
     }
 
     function effectiveArbiter(uint256 taskId) external view returns (address) {
@@ -463,6 +525,7 @@ contract SICEscrowV04 is SicSupportedChain, Ownable, ReentrancyGuard {
         return _requireTask(taskId);
     }
 
+    /// @notice `amount` is the task's funded price in every status; `status` says whether it is still escrowed.
     function paymentChallenge(uint256 taskId) external view returns (Challenge memory challenge) {
         Task storage task = _requireTask(taskId);
         challenge = Challenge({
@@ -521,12 +584,14 @@ contract SICEscrowV04 is SicSupportedChain, Ownable, ReentrancyGuard {
             deadline: deadline,
             postedAt: uint64(block.timestamp),
             submittedAt: 0,
+            disputedAt: 0,
             feeBpsSnapshot: feeBps,
             status: Status.Open,
             bounty: bounty,
             specHash: specHash,
             resultHash: bytes32(0),
-            disputeReasonHash: bytes32(0)
+            disputeReasonHash: bytes32(0),
+            workerGross: 0
         });
         totalEscrowed += amount;
         emit TaskPosted(taskId, msg.sender, amount, deadline, specHash, feeBps, taskArbiter_, bounty);
@@ -563,7 +628,7 @@ contract SICEscrowV04 is SicSupportedChain, Ownable, ReentrancyGuard {
         (uint256 workerNet, uint256 fee, uint256 posterRefund) = _preview(amount, workerGross, task.feeBpsSnapshot);
         address worker = task.worker;
         address poster = task.poster;
-        task.amount = 0;
+        task.workerGross = workerGross;
         task.status = terminal;
         totalEscrowed -= amount;
         _credit(taskId, worker, workerNet);
