@@ -7,6 +7,8 @@ A **read-only** page that shows SIC tasks straight from Base mainnet.
 - Reads the SICEscrow contract at `0x6a156bb17046cb941b79ac7691b242163f98a472` (chain 8453) through public JSON-RPC.
 - It is intentionally a static snapshot of read calls — not a UI for claiming tasks.
 
+**Live preview (GitHub Pages on the fork):** <https://723827783-stack.github.io/sic-escrow/>
+
 ## Run locally
 
 From this folder:
@@ -19,6 +21,23 @@ python3 -m http.server 8000
 Or serve the repo root and open `/examples/task-board/`.
 
 An RPC can be overridden for testing with the query parameter `?rpc=https%3A%2F%2F...` (must be HTTPS).
+
+## Deploy a preview on GitHub Pages
+
+The folder is a complete static site: no build step, and all URLs are relative. GitHub's branch-source setting only accepts `/` or `/docs` as the folder, not an arbitrary subfolder like `examples/task-board/`, so the preview for this PR is served from a small `gh-pages` branch that contains **the same files at its root**:
+
+```sh
+# from the repo root after checking out this PR
+git subtree split --prefix examples/task-board -b gh-pages-export
+git push origin gh-pages-export:gh-pages
+# GitHub → Settings → Pages → Source: Deploy from a branch → gh-pages / (root)
+```
+
+Then open `https://<user>.github.io/<repo>/` — for this PR:
+<https://723827783-stack.github.io/sic-escrow/>.
+Alternatively copy this folder into a separate repository, or serve it with any static host (Cloudflare Pages, Netlify, etc.).
+
+The `gh-pages` branch is only a mirror of `examples/task-board/` for the live preview; the reviewed source is in this folder on the PR branch.
 
 ## What the page reads
 
@@ -75,8 +94,8 @@ It checks:
 
 - Base mainnet chain id is 8453, and the contract's `VERSION()` is `SICEscrow-0.3.0`;
 - `nextTaskId()` is at least 5, so tasks 1–4 exist;
-- tasks 1–4 are `Accepted`, their live `amount` is 0 (paid/closed) and their `specHash` matches the `TaskPosted` log;
-- the four `TaskPosted` logs at their recorded blocks still decode to **1 / 5 / 5 / 5 USDC** and the same deadlines;
+- tasks 1–4 are `Accepted`, their live `amount` is 0 (paid/closed), and their `deadline` / `specHash` match the `TaskPosted` snapshot;
+- the four `TaskPosted` logs at their recorded blocks still decode to **1 / 5 / 5 / 5 USDC** and the same deadlines / specHash values;
 - `posted-amounts.json` matches those decoded log values.
 
 Manual check:

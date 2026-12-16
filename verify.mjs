@@ -106,6 +106,8 @@ for (let id = 1; id <= 4; id++) {
   const lw = log ? decodeWords(log.data) : null;
   const logAmount = lw ? BigInt("0x" + lw(0)) : 0n;
   check(`task ${id}: TaskPosted log at block ${snap.blockNumber} still decodes to ${expected[id] / 1e6} USDC`, !!log && logAmount === BigInt(snap.amountBaseUnits), log ? String(logAmount) : "no log");
+  check(`task ${id}: TaskPosted log deadline matches snapshot`, !!log && Number(BigInt("0x" + lw(1))) === snap.deadline);
+  check(`task ${id}: TaskPosted log specHash matches snapshot`, !!log && "0x" + lw(2) === snap.specHash);
 }
 check("task 1 is Accepted and amount 0 in direct call", task1.status === 5 && task1.amount === 0n);
 console.log(`\nChecked ${checks} conditions at Base block ${block}. ${failures === 0 ? "ALL PASS" : failures + " FAILURES"}`);

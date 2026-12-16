@@ -50,6 +50,7 @@ const state = {
   rpcIndex: 0,
   requestCount: 0,
   inFlight: false,
+  signature: null,
 };
 
 function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
@@ -96,6 +97,7 @@ async function rpcBatch(calls) {
   for (let attempt = 0; attempt < RPCS.length * 2; attempt++) {
     const idx = (state.rpcIndex + attempt) % RPCS.length;
     const endpoint = RPCS[idx];
+    let retryAfterMs = 0;
     try {
       const res = await fetch(endpoint, {
         method: "POST",
@@ -103,7 +105,13 @@ async function rpcBatch(calls) {
         body: JSON.stringify(payload),
         signal: AbortSignal.timeout(RPC_TIMEOUT_MS),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status} from ${new URL(endpoint).host}`);
+      if (!res.ok) {
+        if (res.status === 429) {
+          const ra = Number(res.headers.get("Retry-After"));
+          if (Number.isFinite(ra) && ra > 0) retryAfterMs = Math.min(ra * 1000, 3000);
+        }
+        throw new Error(`HTTP ${res.status} from ${new URL(endpoint).host}`);
+      }
       const data = await res.json();
       const replies = Array.isArray(data) ? data : [data];
       const byId = new Map(replies.map((r) => [r.id, r]));
@@ -119,7 +127,7 @@ async function rpcBatch(calls) {
       return results;
     } catch (err) {
       lastError = err;
-      if (attempt < RPCS.length * 2 - 1) await sleep(220 * (attempt + 1));
+      if (attempt < RPCS.length * 2 - 1) await sleep(Math.max(220 * (attempt + 1), retryAfterMs));
     }
   }
   throw lastError || new Error("All Base RPC endpoints failed");
@@ -349,15 +357,22 @@ async function refresh({ quiet = false } = {}) {
   if (!quiet) $("status-message").textContent = "Reading tasks from Base mainnet…";
   try {
     const { tasks, block, version } = await fetchTasks();
+    const signature = JSON.stringify(tasks, (_key, value) => (typeof value === "bigint" ? value.toString() : value));
+    const changed = signature !== state.signature;
     state.tasks = tasks;
     state.block = block;
     state.version = version;
     state.lastRead = new Date();
     state.hasLoaded = true;
+    state.signature = signature;
     state.filter = state.filter || "all";
-    renderFilter();
-    renderSummary();
-    renderTasks();
+    // A 60s poll should not replace the DOM (and steal focus / re-read aria-live)
+    // when the contract data is unchanged.
+    if (changed) {
+      renderFilter();
+      renderSummary();
+      renderTasks();
+    }
     setError(null);
     $("error-box").hidden = true;
     $("version-value").textContent = version || "—";
@@ -366,6 +381,7 @@ async function refresh({ quiet = false } = {}) {
     $("status-message").textContent = `Read ${tasks.length} task${tasks.length === 1 ? "" : "s"} at block ${block.toLocaleString("en-US")} via ${new URL(RPCS[state.rpcIndex]).host} — ${state.requestCount} batched JSON-RPC request${state.requestCount === 1 ? "" : "s"}.`;
   } catch (err) {
     setError(err);
+    $("task-grid").setAttribute("aria-busy", "false");
     if (!state.hasLoaded) $("status-message").textContent = "Could not load tasks yet. See the message below.";
     else $("status-message").textContent = "The last refresh failed; showing the previous read.";
   } finally {
