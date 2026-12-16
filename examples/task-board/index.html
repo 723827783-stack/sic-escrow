@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="description" content="Read-only task board for the SIC USDC escrow on Base mainnet. No wallet, no backend, no tracking.">
+  <title>SIC Task Board · read-only on Base</title>
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <div class="page">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">SIC</div>
+        <div>
+          <p class="eyebrow">Super Intelligent Cash · task escrow</p>
+          <h1>SIC Task Board</h1>
+        </div>
+      </div>
+      <p class="network-badge"><span class="network-dot" aria-hidden="true"></span>Base mainnet · 8453</p>
+    </header>
+
+    <main id="main">
+      <section class="hero" aria-labelledby="hero-title">
+        <div>
+          <p class="kicker">Read-only · no wallet</p>
+          <h2 id="hero-title">Every task, straight from the contract.</h2>
+          <p class="lede">No wallet connection. No backend. No login. This page reads the SICEscrow contract through public JSON-RPC and shows every task, from the first post to the final payout.</p>
+        </div>
+
+        <dl class="contract-panel" aria-label="Contract information">
+          <div>
+            <dt>Contract</dt>
+            <dd class="contract-value">
+              <a id="contract-link" class="mono address" href="https://basescan.org/address/0x6a156bb17046cb941b79ac7691b242163f98a472" target="_blank" rel="noopener noreferrer">0x6a156bb17046cb941b79ac7691b242163f98a472</a>
+              <button class="copy-button" id="copy-contract" type="button" aria-label="Copy contract address">Copy</button>
+            </dd>
+          </div>
+          <div>
+            <dt>Version</dt>
+            <dd id="version-value" class="mono">—</dd>
+          </div>
+          <div>
+            <dt>Last read</dt>
+            <dd id="last-read">—</dd>
+          </div>
+        </dl>
+      </section>
+
+      <section class="summary" aria-label="Summary">
+        <div class="metric">
+          <span class="metric-value" id="metric-total">—</span>
+          <span class="metric-label">tasks</span>
+        </div>
+        <div class="metric">
+          <span class="metric-value" id="metric-open">—</span>
+          <span class="metric-label">open</span>
+        </div>
+        <div class="metric">
+          <span class="metric-value" id="metric-progress">—</span>
+          <span class="metric-label">in progress</span>
+        </div>
+        <div class="metric">
+          <span class="metric-value" id="metric-complete">—</span>
+          <span class="metric-label">closed</span>
+        </div>
+        <div class="metric metric-wide">
+          <span class="metric-value" id="metric-posted">—</span>
+          <span class="metric-label">USDC originally posted</span>
+        </div>
+      </section>
+
+      <section class="controls" aria-label="Task controls">
+        <div class="control-group">
+          <label for="status-filter">Filter by status</label>
+          <select id="status-filter" aria-label="Filter tasks by status">
+            <option value="all">All statuses</option>
+          </select>
+        </div>
+        <button id="refresh-button" class="refresh-button" type="button">Refresh on-chain data</button>
+      </section>
+
+      <p id="status-message" class="status-message" role="status" aria-live="polite">Loading tasks from Base mainnet…</p>
+
+      <div id="error-box" class="error-box" role="alert" hidden>
+        <div>
+          <strong>Could not read the contract.</strong>
+          <span id="error-detail">The public RPC may be busy or rate-limited.</span>
+        </div>
+        <button id="retry-button" type="button">Try again</button>
+      </div>
+
+      <section id="task-grid" class="task-grid" aria-live="polite" aria-busy="true"></section>
+
+      <p id="empty-state" class="empty-state" hidden>No tasks match this status.</p>
+    </main>
+
+    <footer class="footer">
+      <p>Read-only dashboard · no wallet, no keys, no backend, no tracking.</p>
+      <p><a href="https://github.com/siccfo/sic-escrow" target="_blank" rel="noopener noreferrer">SIC Escrow on GitHub</a> · MIT licensed.</p>
+    </footer>
+  </div>
+
+  <noscript>
+    <div class="noscript">This task board needs JavaScript to read the SIC contract through a public Base RPC.</div>
+  </noscript>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
